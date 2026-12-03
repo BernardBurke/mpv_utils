@@ -131,55 +131,201 @@ function minimum_length (){
 
 
 validate_edl() {
-    EDL_FILE="$1"
-    ANY_PROBLEMS=false
+    local EDL_FILE="$1"
+    local ANY_PROBLEMS=false
+    local EDL_FILE_ONLY
     EDL_FILE_ONLY="$(basename "$EDL_FILE")"
-    #TMP_EDL_DIR=$(mktemp -d)
-    TMP_EDL_DIR=/tmp
-    message "$TMP_EDL_DIR is the correction directory"
-    TMP_EDL_FILE="$TMP_EDL_DIR/$EDL_FILE_ONLY"
-    #read -p "Press Return to continue with $EDL_FILE"
+    local TMP_EDL_DIR="/tmp"
+    local TMP_EDL_FILE="$TMP_EDL_DIR/$EDL_FILE_ONLY"
+    local EDL_DIR
+    EDL_DIR="$(cd "$(dirname "$EDL_FILE")" && pwd)"
+
+    _edl_msg() {
+        if declare -F message >/dev/null 2>&1; then
+            message "$1"
+        else
+            echo "$1"
+        fi
+    }
+
+    # Accurate UTF-8 byte counter (LC_ALL=C evaluated inside subshell before ${#1})
+    _utf8_byte_len() {
+        LC_ALL=C bash -c 'printf "%s" "${#1}"' _ "$1"
+    }
+
     if [[ ! -f "$EDL_FILE" ]]; then
         echo "${EDL_FILE} does not exist"
         return 1
     fi
 
+    _edl_msg "$TMP_EDL_DIR is the correction directory"
     echo "# mpv EDL v0" > "$TMP_EDL_FILE"
 
-    SAVED_IFS="$IFS"
+    local line_num=0
+    local raw_line line filepath start end rest byte_len check_path
 
-    while IFS=, read -r line start end; do
-        if [[ ${line::1} != "#" ]]; then
-            if [[ ! -f "$line" ]]; then
-                ANY_PROBLEMS=true
-                message "$line does not exist"
-                echo "# $line" >> "$TMP_EDL_FILE"
-            elif [[ "$start" == "" ]]; then
-                ANY_PROBLEMS=true
-                message "invalid start time in $EDL_FILE on line $line"
-                echo "# $line" >> "$TMP_EDL_FILE"
-            elif [[ "$end" == "" ]]; then
-                ANY_PROBLEMS=true
-                message "invalid start time"
-                echo "# $line" >> "$TMP_EDL_FILE"
-            else
-                echo "$line,$start,$end" >> "$TMP_EDL_FILE"
-            fi 
-        else
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        ((line_num++))
+        line="$raw_line"
+
+        # 1. Strip Windows CRLF (\r)
+        if [[ "$line" == *$'\r' ]]; then
+            line="${line%$'\r'}"
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: Stripped trailing CR (\\r)"
+        fi
+
+        # 2. Skip existing header or blank/whitespace-only lines
+        if [[ "$line" =~ ^#[[:space:]]*mpv[[:space:]]+EDL[[:space:]]+v0[[:space:]]*$ ]]; then
+            continue
+        fi
+        if [[ -z "${line//[[:space:]]/}" ]]; then
+            continue
+        fi
+
+        # 3. Preserve real comments untouched
+        if [[ "${line#"${line%%[![:space:]]*}"}" == \#* ]]; then
             echo "$line" >> "$TMP_EDL_FILE"
-        fi 
+            continue
+        fi
+
+        # 4. Catch trailing semicolons (causes 'Missing filename in segment.')
+        if [[ "$line" =~ \;[[:space:]]*$ ]]; then
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: Stripped trailing semicolon ';' from record"
+            line="${line%;*}"
+        fi
+
+        # 5. Parse %length% records vs standard comma-delimited records (allowing spaces after commas)
+        filepath=""
+        start=""
+        end=""
+        local had_prefix=false
+        local prefix_valid=true
+
+        if [[ "$line" =~ ^%([0-9]+)%(.*)$ ]]; then
+            had_prefix=true
+            local declared_len="${BASH_REMATCH[1]}"
+            local payload="${BASH_REMATCH[2]}"
+            local actual_bytes
+            actual_bytes=$(_utf8_byte_len "$payload")
+
+            if [[ "$declared_len" -eq 0 || "$declared_len" -gt "$actual_bytes" ]]; then
+                ANY_PROBLEMS=true
+                _edl_msg "Line $line_num: Invalid %$declared_len% byte prefix"
+                echo "# INVALID_PREFIX: $line" >> "$TMP_EDL_FILE"
+                continue
+            fi
+
+            filepath="$(LC_ALL=C bash -c 'printf "%s" "${1:0:$2}"' _ "$payload" "$declared_len")"
+            rest="$(LC_ALL=C bash -c 'printf "%s" "${1:$2}"' _ "$payload" "$declared_len")"
+
+            # Verify %length% landed cleanly on comma or end-of-line
+            if [[ -n "$rest" && "$rest" != ,* ]]; then
+                ANY_PROBLEMS=true
+                prefix_valid=false
+                _edl_msg "Line $line_num: %$declared_len% byte count mismatch (likely multi-byte UTF-8); recalculating"
+                if [[ "$payload" =~ ^(.+),[[:space:]]*([^,]+),[[:space:]]*([^,]+)$ ]]; then
+                    filepath="${BASH_REMATCH[1]}"
+                    start="${BASH_REMATCH[2]}"
+                    end="${BASH_REMATCH[3]}"
+                fi
+            else
+                rest="${rest#,}"
+                IFS=',' read -r start end <<< "$rest"
+            fi
+
+        elif [[ "$line" =~ ^(.+),[[:space:]]*([^,]+),[[:space:]]*([^,]+)$ ]]; then
+            filepath="${BASH_REMATCH[1]}"
+            start="${BASH_REMATCH[2]}"
+            end="${BASH_REMATCH[3]}"
+            filepath="${filepath%"${filepath##*[![:space:]]}"}"
+        else
+            filepath="${line%%,*}"
+            filepath="${filepath%"${filepath##*[![:space:]]}"}"
+            rest="${line#*,}"
+            [[ "$rest" == "$line" ]] && rest=""
+            IFS=',' read -r start end <<< "$rest"
+        fi
+
+        # Trim surrounding whitespace from start and end offsets
+        start="${start#"${start%%[![:space:]]*}"}"
+        start="${start%"${start##*[![:space:]]}"}"
+        end="${end#"${end%%[![:space:]]*}"}"
+        end="${end%"${end##*[![:space:]]}"}"
+
+        # 6. Strip accidental surrounding quotes
+        if [[ "$filepath" =~ ^\".*\"$ || "$filepath" =~ ^\'.*\'$ ]]; then
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: Stripped quotes from $filepath"
+            filepath="${filepath:1:${#filepath}-2}"
+        fi
+
+        # 7. Catch empty filename
+        if [[ -z "${filepath//[[:space:]]/}" ]]; then
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: Missing filename in segment -> '$line'"
+            echo "# MISSING_FILENAME: $line" >> "$TMP_EDL_FILE"
+            continue
+        fi
+
+        # 8. Resolve relative path against EDL directory and verify file exists & is non-empty
+        check_path="$filepath"
+        [[ "$check_path" != /* ]] && check_path="$EDL_DIR/$check_path"
+
+        if [[ ! -f "$check_path" ]]; then
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: '$filepath' does not exist"
+            echo "# MISSING_FILE: $line" >> "$TMP_EDL_FILE"
+            continue
+        elif [[ ! -s "$check_path" ]]; then
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: '$filepath' is 0 bytes"
+            echo "# EMPTY_FILE: $line" >> "$TMP_EDL_FILE"
+            continue
+        fi
+
+        # 9. Validate start and end/length values
+        if [[ -z "$start" || ! "$start" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: invalid start time ('$start') in $EDL_FILE"
+            echo "# INVALID_START: $line" >> "$TMP_EDL_FILE"
+            continue
+        fi
+
+        if [[ -z "$end" || ! "$end" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+            ANY_PROBLEMS=true
+            _edl_msg "Line $line_num: invalid length/end time ('$end') in $EDL_FILE"
+            echo "# INVALID_END: $line" >> "$TMP_EDL_FILE"
+            continue
+        fi
+
+        # 10. Allowlist check: wrap anything outside [A-Za-z0-9_./ -] or multi-byte UTF-8 in %bytes%
+        byte_len=$(_utf8_byte_len "$filepath")
+        local char_len="${#filepath}"
+
+        if [[ ! "$filepath" =~ ^[A-Za-z0-9_./\ -]+$ || "$byte_len" -ne "$char_len" ]]; then
+            if ! $had_prefix || ! $prefix_valid; then
+                ANY_PROBLEMS=true
+                _edl_msg "Line $line_num: Wrapped special/UTF-8 filename in %${byte_len}% prefix"
+            fi
+            echo "%${byte_len}%${filepath}, ${start}, ${end}" >> "$TMP_EDL_FILE"
+        else
+            echo "${filepath}, ${start}, ${end}" >> "$TMP_EDL_FILE"
+        fi
+
     done < "$EDL_FILE"
 
-    message "The temp EDL directory is $TMP_EDL_DIR"
+    _edl_msg "The temp EDL directory is $TMP_EDL_DIR"
 
     if $ANY_PROBLEMS; then
-        message "$EDL_FILE had problems. A corrected version written as $TMP_EDL_FILE"
+        _edl_msg "$EDL_FILE had problems. A corrected version written as $TMP_EDL_FILE"
         return 1
     else
-        rm -v "$TMP_EDL_FILE"
-        echo "no problems in $TMP_EDL_FILE"
-    fi 
-
+        rm -f "$TMP_EDL_FILE"
+        echo "No problems in $EDL_FILE"
+        return 0
+    fi
 }
 
 convert_edl_file_content() {
